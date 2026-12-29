@@ -46,12 +46,12 @@ static SHOW_VARIABLES_LIKE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     ))
     .unwrap()
 });
-// `SHOW VARIABLES LIKE 'name'` for a single variable. `SHOW_VARIABLES_LIKE_PATTERN`
-// above consumes the whole `LIKE ...` clause, so a named lookup has to be
-// recognised first or it degrades to the blank compatibility row.
-static SHOW_VARIABLES_LIKE_NAME_PATTERN: Lazy<Regex> = Lazy::new(|| {
+// `SHOW VARIABLES LIKE '<pattern>'`. `SHOW_VARIABLES_LIKE_PATTERN` above
+// consumes the whole `LIKE ...` clause, so this has to be recognised first or
+// it degrades to the blank compatibility row. The pattern is group 2 or 3.
+static SHOW_VARIABLES_LIKE_LITERAL_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(
-        "(?i)^SHOW {VARIABLES_SCOPE}VARIABLES LIKE\\s+['\"]([a-zA-Z0-9_.]+)['\"]\\s*;?\\s*$"
+        "(?i)^SHOW {VARIABLES_SCOPE}VARIABLES LIKE\\s+(?:'([^']*)'|\"([^\"]*)\")\\s*;?\\s*$"
     ))
     .unwrap()
 });
@@ -159,13 +159,18 @@ fn select_function(name: &str, value: Option<&str>) -> RecordBatches {
 // | Variable_name | Value |
 // | xx            | yy    |
 fn show_variables(name: &str, value: &str) -> RecordBatches {
+    show_variable_rows(vec![(name.to_string(), value.to_string())])
+}
+
+fn show_variable_rows(rows: Vec<(String, String)>) -> RecordBatches {
     let schema = Arc::new(Schema::new(vec![
         ColumnSchema::new("Variable_name", ConcreteDataType::string_datatype(), true),
         ColumnSchema::new("Value", ConcreteDataType::string_datatype(), true),
     ]));
+    let (names, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     let columns = vec![
-        Arc::new(StringVector::from(vec![name])) as _,
-        Arc::new(StringVector::from(vec![value])) as _,
+        Arc::new(StringVector::from(names)) as _,
+        Arc::new(StringVector::from(values)) as _,
     ];
     RecordBatches::try_from_columns(schema, columns)
         // unwrap is safe because the schema and data are definitely able to form a recordbatch, they are all string type
@@ -197,16 +202,7 @@ fn select_variable(query: &str, query_context: QueryContextRef) -> Option<Output
             .collect();
 
         // get value of variables from known sources or fallback to defaults
-        let value = match var_as[0] {
-            "session.time_zone" | "time_zone" => query_context.timezone().to_string(),
-            "system_time_zone" => system_timezone_name(),
-            "max_execution_time" | "session.max_execution_time" => {
-                query_context.query_timeout_as_millis().to_string()
-            }
-            _ => session::mysql_variables::value_of(var_as[0])
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "0".to_owned()),
-        };
+        let value = variable_value(var_as[0], &query_context).unwrap_or_else(|| "0".to_owned());
 
         values.push(Arc::new(StringVector::from(vec![value])) as _);
         match var_as.len() {
@@ -264,7 +260,70 @@ fn check_select_user_or_var(query: &str, query_context: QueryContextRef) -> Opti
     Some(Output::new_with_record_batches(recordbatches))
 }
 
-fn check_show_variables(query: &str) -> Option<Output> {
+/// The value the `@@name` lookup and `SHOW VARIABLES LIKE` report for `name`,
+/// matched case-insensitively. `None` for a variable neither the session nor
+/// [`session::mysql_variables`] defines.
+fn variable_value(name: &str, query_context: &QueryContextRef) -> Option<String> {
+    match name.to_ascii_lowercase().as_str() {
+        "session.time_zone" | "time_zone" => Some(query_context.timezone().to_string()),
+        "system_time_zone" => Some(system_timezone_name()),
+        "max_execution_time" | "session.max_execution_time" => {
+            Some(query_context.query_timeout_as_millis().to_string())
+        }
+        name => session::mysql_variables::value_of(name).map(str::to_string),
+    }
+}
+
+/// Answers `SHOW VARIABLES LIKE '<pattern>'` with one row per matching
+/// variable, sorted by name as MySQL does, or no row when nothing matches.
+fn show_variables_like(pattern: &str, query_context: &QueryContextRef) -> RecordBatches {
+    // An exact name first: it also resolves the aliases and the `session.`
+    // prefix, which a pattern match on the canonical names would miss. MySQL
+    // reports the variable name in lowercase whatever case the client sent.
+    if let Some(value) = variable_value(pattern, query_context) {
+        return show_variables(&pattern.to_ascii_lowercase(), &value);
+    }
+
+    let matcher = like_pattern_to_regex(pattern);
+    let mut rows = ["max_execution_time", "system_time_zone", "time_zone"]
+        .into_iter()
+        .filter_map(|name| Some((name, variable_value(name, query_context)?)))
+        .chain(std::iter::once(("lower_case_table_names", "0".to_string())))
+        .chain(
+            session::mysql_variables::compatibility_variables()
+                .map(|(name, value)| (name, value.to_string())),
+        )
+        .filter(|(name, _)| matcher.is_match(name))
+        .map(|(name, value)| (name.to_string(), value))
+        .collect::<Vec<_>>();
+    rows.sort();
+    show_variable_rows(rows)
+}
+
+/// Translates a SQL `LIKE` pattern into an anchored, case-insensitive regex:
+/// `%` matches any run of characters, `_` one character, and a backslash makes
+/// the next character literal.
+fn like_pattern_to_regex(pattern: &str) -> Regex {
+    let mut regex = String::from("(?is)^");
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => regex.push_str(".*"),
+            '_' => regex.push('.'),
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    regex.push_str(&regex::escape(&escaped.to_string()));
+                }
+            }
+            c => regex.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    regex.push('$');
+    // unwrap is safe because every literal character is escaped
+    Regex::new(&regex).unwrap()
+}
+
+fn check_show_variables(query: &str, query_context: &QueryContextRef) -> Option<Output> {
     let recordbatches = if SHOW_SQL_MODE_PATTERN.is_match(query) {
         Some(show_variables(
             "sql_mode",
@@ -272,21 +331,15 @@ fn check_show_variables(query: &str) -> Option<Output> {
         ))
     } else if SHOW_LOWER_CASE_PATTERN.is_match(query) {
         Some(show_variables("lower_case_table_names", "0"))
-    } else if let Some(matched) = SHOW_VARIABLES_LIKE_NAME_PATTERN.captures(query) {
-        // A single named variable, resolved from the same definitions
-        // `information_schema.session_variables` reports. A name this module
-        // does not define keeps the empty compatibility row.
-        // `VARIABLES_SCOPE` is itself a capture group, so the name is group 2.
-        let name = matched
+    } else if let Some(matched) = SHOW_VARIABLES_LIKE_LITERAL_PATTERN.captures(query) {
+        // `VARIABLES_SCOPE` is itself a capture group, so the pattern is in
+        // group 2 when single-quoted and group 3 when double-quoted.
+        let pattern = matched
             .get(2)
-            .expect("the name group always matches")
+            .or_else(|| matched.get(3))
+            .expect("one of the quoted groups always matches")
             .as_str();
-        match session::mysql_variables::value_of(name) {
-            // MySQL reports the variable name in lowercase whatever case the
-            // client sent.
-            Some(value) => Some(show_variables(&name.to_ascii_lowercase(), value)),
-            None => Some(show_variables("", "")),
-        }
+        Some(show_variables_like(pattern, query_context))
     } else if let Some(matched) = SHOW_VARIABLES_LIKE_PATTERN.find(query) {
         let mut remainder = strip_leading_comments(&query[matched.end()..]);
         while let Some(rest) = remainder.strip_prefix(';') {
@@ -552,7 +605,7 @@ pub(crate) fn check(
             .or_else(|| check_select_user_or_var(query, query_ctx.clone()))
             .or_else(|| check_others(query))
     } else if keyword.eq_ignore_ascii_case("SHOW") {
-        check_show_variables(query)
+        check_show_variables(query, &query_ctx)
             .or_else(|| check_show_warnings(query, &session))
             .or_else(|| check_others(query))
     } else if query.starts_with("/*!")
@@ -578,9 +631,11 @@ pub(crate) fn check(
 mod test {
 
     use common_query::OutputData;
+    use common_time::Timezone;
     use common_time::timezone::set_default_timezone;
+    use datatypes::arrow::util::display::array_value_to_string;
     use session::Session;
-    use session::context::{Channel, QueryContext};
+    use session::context::{Channel, QueryContext, QueryContextBuilder};
 
     use super::*;
 
@@ -715,17 +770,6 @@ mod test {
 +---------------+----------+";
         test(query, expected);
 
-        // A name the shared definitions do not cover keeps the empty
-        // compatibility row.
-        let query = "show variables like 'not_a_variable'";
-        let expected = "\
-+---------------+-------+
-| Variable_name | Value |
-+---------------+-------+
-|               |       |
-+---------------+-------+";
-        test(query, expected);
-
         let query = "show variables like 'lower_case_table_names'";
         let expected = "\
 +------------------------+-------+
@@ -743,6 +787,78 @@ mod test {
 | 00:00:00                         |
 +----------------------------------+";
         test(query, expected);
+    }
+
+    #[test]
+    fn test_show_variables_like() {
+        fn rows(query: &str) -> Vec<(String, String)> {
+            let session = Arc::new(Session::new(None, Channel::Mysql, Default::default(), 0));
+            let query_ctx = QueryContextBuilder::default()
+                .timezone(Timezone::from_tz_string("+08:00").unwrap())
+                .build()
+                .into();
+            let output = check(query, query_ctx, session).expect("should be absorbed");
+            let OutputData::RecordBatches(batches) = output.data else {
+                unreachable!()
+            };
+            let mut rows = vec![];
+            for batch in batches.iter() {
+                for i in 0..batch.num_rows() {
+                    let cell = |column: usize| {
+                        array_value_to_string(batch.column(column).as_ref(), i).unwrap()
+                    };
+                    rows.push((cell(0), cell(1)));
+                }
+            }
+            rows
+        }
+        fn row(name: &str, value: &str) -> (String, String) {
+            (name.to_string(), value.to_string())
+        }
+
+        // A session variable reports the session's value.
+        assert_eq!(
+            vec![row("time_zone", "+08:00")],
+            rows("SHOW VARIABLES LIKE 'time_zone'")
+        );
+        assert_eq!(
+            vec![row("time_zone", "+08:00")],
+            rows("show session variables like 'TIME_ZONE';")
+        );
+        // An alias still resolves by its exact name.
+        assert_eq!(
+            vec![row("tx_isolation", "REPEATABLE-READ")],
+            rows("show variables like 'tx_isolation'")
+        );
+        // `%` and `_` are wildcards, and the rows are sorted by name.
+        assert_eq!(
+            vec![row("version_comment", "GreptimeDB")],
+            rows("SHOW VARIABLES LIKE 'version%'")
+        );
+        assert_eq!(
+            vec![
+                row("interactive_timeout", "31536000"),
+                row("net_write_timeout", "31536000"),
+                row("wait_timeout", "31536000"),
+            ],
+            rows("show variables like '%TIMEOUT'")
+        );
+        assert_eq!(
+            vec![
+                row("transaction_isolation", "REPEATABLE-READ"),
+                row("transaction_read_only", "0"),
+            ],
+            rows("show variables like \"transaction_%\"")
+        );
+        // A backslash makes `_` literal.
+        assert_eq!(
+            vec![row("wait_timeout", "31536000")],
+            rows("show variables like 'wait\\_timeout'")
+        );
+        assert!(rows("show variables like 'wait\\_timeou\\_'").is_empty());
+        // No match is an empty result, as in MySQL.
+        assert!(rows("show variables like 'not_a_variable'").is_empty());
+        assert!(rows("show variables like 'version'").is_empty());
     }
 
     #[test]
