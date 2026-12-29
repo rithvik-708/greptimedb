@@ -144,15 +144,42 @@ SHOW VARIABLES LIKE 'WAIT_TIMEOUT';
 | wait_timeout  | 31536000 |
 +---------------+----------+
 
--- A name the shared definitions do not cover keeps the blank compatibility row.
+-- A pattern that matches nothing returns no row, as MySQL's does.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'not_a_variable';
 
-+---------------+-------+
-| Variable_name | Value |
-+---------------+-------+
-|               |       |
-+---------------+-------+
+affected_rows: 0
+
+-- A session variable reports the session's value.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'time_zone';
+
++---------------+---------------+
+| Variable_name | Value         |
++---------------+---------------+
+| time_zone     | Asia/Shanghai |
++---------------+---------------+
+
+-- `%` and `_` are wildcards, and the rows are sorted by name.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'version%';
+
++-----------------+------------+
+| Variable_name   | Value      |
++-----------------+------------+
+| version_comment | GreptimeDB |
++-----------------+------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE '%timeout';
+
++---------------------+----------+
+| Variable_name       | Value    |
++---------------------+----------+
+| interactive_timeout | 31536000 |
+| net_write_timeout   | 31536000 |
+| wait_timeout        | 31536000 |
++---------------------+----------+
 
 -- SQLNESS PROTOCOL MYSQL
 SELECT @@wait_timeout;
